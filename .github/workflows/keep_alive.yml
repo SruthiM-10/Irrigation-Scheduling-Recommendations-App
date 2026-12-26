@@ -1,22 +1,72 @@
-name: Keep Streamlit App Awake
+name: Keep Streamlit App Alive
+
 on:
   schedule:
-    # Runs every 8 hours (Streamlit hibernates after ~12-24 hours)
     - cron: "0 */8 * * *"
-  workflow_dispatch: # Allows you to run it manually for testing
+  workflow_dispatch:
+    inputs:
+      app_url:
+        description: "Streamlit app URL (overrides STREAMLIT_APP_URL secret if provided)"
+        required: false
+        type: string
 
 jobs:
-  keep-alive:
+  ping-app:
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+    timeout-minutes: 5
 
-      - name: Create empty commit
+    steps:
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Playwright and Chromium
         run: |
-          git config --local user.email "github-actions[bot]@users.noreply.github.com"
-          git config --local user.name "github-actions[bot]"
-          git commit --allow-empty -m "chore: keep-alive ping"
-          git push
+          python -m pip install --upgrade pip
+          pip install playwright
+          playwright install --with-deps chromium
+
+      - name: Visit app and wake if sleeping
+        env:
+          APP_URL: ${{ inputs.app_url || secrets.STREAMLIT_APP_URL }}
+        run: |
+          if [ -z "$APP_URL" ]; then
+            echo "Error: Set STREAMLIT_APP_URL in repository secrets or pass app_url in workflow_dispatch."
+            exit 1
+          fi
+
+          python - <<'EOF'
+          import os
+          from playwright.sync_api import sync_playwright, TimeoutError as PlaywrightTimeoutError
+
+          url = os.environ["APP_URL"].strip()
+          print(f"Opening {url} ...")
+
+          with sync_playwright() as p:
+              browser = p.chromium.launch(headless=True)
+              context = browser.new_context(viewport={"width": 1280, "height": 800})
+              page = context.new_page()
+              page.set_default_timeout(30000)
+
+              page.goto(url, wait_until="domcontentloaded")
+              page.wait_for_timeout(5000)
+
+              wake_button = page.get_by_role(
+                  "button", name="Yes, get this app back up!"
+              )
+
+              if wake_button.count() > 0 and wake_button.first.is_visible():
+                  print("App is sleeping. Clicking wake button...")
+                  wake_button.first.click()
+                  try:
+                      wake_button.first.wait_for(state="hidden", timeout=45000)
+                  except PlaywrightTimeoutError:
+                      print("Wake button still visible after 45s; app may still be booting.")
+                  page.wait_for_timeout(8000)
+              else:
+                  print("App appears awake or no sleep prompt detected.")
+
+              print("Final page title:", page.title())
+              browser.close()
+          EOF
